@@ -12,6 +12,8 @@ from dataclasses import dataclass
 
 import numpy as np
 import pandas as pd
+import pyarrow as pa
+import pyarrow.parquet as pq
 import torch
 import torchvision.transforms as T
 import zarr
@@ -357,13 +359,16 @@ def main(args):
 
         result_df = []
         malloc_trim = getattr(ctypes.CDLL(None), "malloc_trim", None) if sys.platform == "linux" else None  # glibc only
-        origin_csv = os.path.join(args.result_path, f"{ccconfig.mode}_{rank:03d}_{world_size:03d}_origin.csv")
+        origin_file = os.path.join(args.result_path, f"{ccconfig.mode}_{rank:03d}_{world_size:03d}_origin.parquet")
         n_capped = 0  # traces whose nmad*MAD exceeded the ceiling; reported after the loop
+        origin, pending = None, []  # the origin file's writer, opened with the first batch's columns, and the batches not yet written
         for i, data in enumerate(tqdm(dataloader, position=rank, desc=f"{rank}/{world_size}: computing")):
 
             if args.mode == "CC":
                 idx_eve1 = data[0]["info"]["idx_eve"]
                 idx_eve2 = data[1]["info"]["idx_eve"]
+                idx_sta1 = data[0]["info"]["idx_sta"]   # a pair can join two instruments of one site (HH with BH): both are written
+                idx_sta2 = data[1]["info"]["idx_sta"]
             if args.mode == "TM":
                 idx_mseed = data[0]["index"]
                 idx_eve = data[1]["info"]["idx_eve"]
@@ -385,7 +390,8 @@ def main(args):
                     {
                         "idx_eve1": idx_eve1,
                         "idx_eve2": idx_eve2,
-                        "idx_sta": idx_sta,
+                        "idx_sta1": idx_sta1,   # the two windows' instruments, at one site
+                        "idx_sta2": idx_sta2,
                         "phase_type": phase_type,
                         "tt_dt": tt_dt.astype(np.float64).reshape(-1),  # float32 from the model
                         "dt": cc_dt.reshape(-1),
@@ -402,7 +408,12 @@ def main(args):
                 for k in range(result["cc_peaks_cc"].shape[-1]):
                     peaks[f"shift{k + 2}"] = result["cc_peaks_shift"][..., k].reshape(-1).round(2)
                     peaks[f"cc{k + 2}"] = result["cc_peaks_cc"][..., k].reshape(-1).astype(np.float32)
-                batch_df.assign(**peaks).to_csv(origin_csv, mode="w" if i == 0 else "a", header=i == 0, index=False)
+                ## as Parquet, a row group per 256 batches: as csv, pandas spent more time turning these numbers into text than the card spent on the correlations
+                pending.append(pa.Table.from_pandas(batch_df.assign(**peaks), preserve_index=False))
+                if origin is None:
+                    origin = pq.ParquetWriter(origin_file, pending[0].schema, compression="zstd")
+                if len(pending) == 256:
+                    origin.write_table(pa.concat_tables(pending)); pending = []
                 result_df.append(
                     batch_df[
                         (batch_df["cc"].abs() >= ccconfig.min_cc)
@@ -465,6 +476,10 @@ def main(args):
                         )
                     )
 
+        if origin is not None:
+            if pending:
+                origin.write_table(pa.concat_tables(pending))
+            origin.close()
         if n_capped > 0:
             print(f"\n[rank {rank}] {n_capped} correlation traces had nmad*MAD above the "
                   f"{getattr(ccconfig, 'mad_ceiling', 0.99)} ceiling and were capped there -- their noise "
@@ -500,7 +515,7 @@ def main(args):
 
                 # %% merge different instrument types of the same stations
                 stations["network_station"] = stations["network"] + "." + stations["station"]
-                result_df = result_df.merge(stations[["network_station", "idx_sta"]], on="idx_sta", how="left")
+                result_df = result_df.merge(stations[["network_station", "idx_sta"]].rename(columns={"idx_sta": "idx_sta1"}), on="idx_sta1", how="left")   # the site of both windows
                 result_df.sort_values("weight", ascending=False, inplace=True)
                 result_df = (
                     result_df.groupby(["idx_eve1", "idx_eve2", "network_station", "phase_type"]).first().reset_index()
@@ -526,17 +541,14 @@ def main(args):
                 with open(
                     os.path.join(args.result_path, f"{ccconfig.mode}_{rank:03d}_{world_size:03d}_dt.cc"), "w"
                 ) as fp:
-                    for (i, j), record in tqdm(
-                        result_df.groupby(["idx_eve1", "idx_eve2"]), desc=f"{rank}/{world_size} writing"
-                    ):
-                        event_idx1 = event_idx_dict[i]
-                        event_idx2 = event_idx_dict[j]
-                        fp.write(f"# {event_idx1} {event_idx2} 0.000\n")
-                        for k, record_ in record.iterrows():
-                            idx_sta = record_["idx_sta"]
-                            station_id = station_id_dict[idx_sta]
-                            phase_type = record_["phase_type"]
-                            fp.write(f"{station_id} {record_['dt']: .4f} {record_['weight']:.4f} {phase_type}\n")
+                    ## result_df is in the order of its event pairs (sorted above): a header where the pair changes, then its times.
+                    ## One pass over plain columns; a groupby with a pandas row per time took a minute per 50,000 pairs.
+                    pair = None
+                    for i, j, k, dt, weight, phase_type in zip(*(result_df[c].tolist() for c in ("idx_eve1", "idx_eve2", "idx_sta1", "dt", "weight", "phase_type"))):
+                        if (i, j) != pair:
+                            pair = (i, j)
+                            fp.write(f"# {event_idx_dict[i]} {event_idx_dict[j]} 0.000\n")
+                        fp.write(f"{station_id_dict[k]} {dt: .4f} {weight:.4f} {phase_type}\n")   # dt.cc names the site; both windows are at it
 
         # Leave merging to the postprocess script
         # if world_size > 1:
