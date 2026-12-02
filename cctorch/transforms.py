@@ -6,7 +6,6 @@ import torch
 import torch.nn.functional as F
 import torchaudio
 from scipy import sparse
-from scipy.interpolate import CubicSpline
 from scipy.signal.windows import tukey
 from scipy.sparse.linalg import lsmr
 from tqdm import tqdm
@@ -210,6 +209,9 @@ class DetectPeaksCC(torch.nn.Module):
             peak_sign = peak_sign.cpu().numpy()
         else:
             peak_sign, peak_lag = 1.0, np.full((nb, 1, nx), nt)
+        if self.interp:  # each peak with its two neighbours: all the refinement reads, so the correlation itself stays on the card
+            neighbor_index = (topk_idx[..., None] + torch.tensor([-1, 0, 1], device=topk_idx.device)).clamp(0, nt - 1)  # nb, 1, nx, k, 3
+            neighbor_score = torch.gather(xcorr[..., None, :].expand(-1, -1, -1, self.topk, -1), -1, neighbor_index).cpu().numpy()
         topk_score, topk_idx = topk_score.cpu().numpy(), topk_idx.cpu().numpy()
 
         contrast = topk_score[..., 0] - topk_score[..., 1]  # top peak minus second peak of |cc|, nb, 1, nx
@@ -218,13 +220,10 @@ class DetectPeaksCC(torch.nn.Module):
         found = topk_score > 0  # nb, 1, nx, k; a correlation with fewer than k peaks leaves scores of 0
 
         if self.interp:
-            neighbor_index = np.clip(topk_idx[..., None] + np.array([-1, 0, 1]), 0, nt - 1)  # nb, 1, nx, k, 3
-            neighbor_score = np.take_along_axis(xcorr.cpu().numpy()[..., None, :], neighbor_index, axis=-1)
-            x = np.array([-1, 0, 1])
-            y = neighbor_score  # nb, 1, nx, k, 3
-            spl = CubicSpline(x, y, axis=-1)
+            ## a cubic spline through three points is their parabola: read on the same 0.01-sample grid, without building a spline per peak
+            y = neighbor_score.astype(np.float64)  # nb, 1, nx, k, 3 at x = -1, 0, 1
             x_ = np.linspace(-1, 1, 201)
-            y_ = spl(x_)  # nb, 1, nx, k, 201
+            y_ = ((y[..., 0] + y[..., 2]) / 2 - y[..., 1])[..., None] * x_**2 + ((y[..., 2] - y[..., 0]) / 2)[..., None] * x_ + y[..., 1:2]  # nb, 1, nx, k, 201
             ii = np.argmax(y_, axis=-1, keepdims=True)  # nb, 1, nx, k, 1
             topk_idx = topk_idx + x_[ii.squeeze(-1)]  # nb, 1, nx, k
             topk_score = np.take_along_axis(y_, ii, axis=-1).squeeze(-1)  # nb, 1, nx, k
